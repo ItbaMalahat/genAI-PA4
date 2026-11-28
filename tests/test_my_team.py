@@ -681,3 +681,483 @@ def test_tester_cannot_directly_execute_edit(tmp_path):
 
 # Prevent pytest from collecting the imported toolbox function.
 globals().pop("tester_tools", None)
+
+# ==========================================
+# 7. CODER AND TESTER NODE TESTS
+# ==========================================
+
+import pa4.team as team_module
+
+
+def make_worker_state(tmp_path, **updates):
+    state = make_state(
+        task_dir=str(tmp_path),
+        instructions="Fix the bug",
+    )
+    state.update(updates)
+    return state
+
+
+def make_worker_record(
+    stop="final_answer",
+    content="Worker report",
+    prompt_tokens=100,
+    completion_tokens=20,
+):
+    return {
+        "stop": stop,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "messages": [
+            {
+                "role": "assistant",
+                "content": content,
+            }
+        ],
+    }
+
+
+def test_coder_node_normal_turn(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(content="Fixed bug")
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    llm = FakeLLM(make_response())
+
+    result = team_module.coder_node(
+        make_worker_state(tmp_path),
+        llm,
+        TeamConfig(),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["coder_report"] == (
+        "[final_answer] Fixed bug"
+    )
+    assert result.update["prompt_tokens"] == 100
+    assert result.update["completion_tokens"] == 20
+    assert result.update["pending"] == []
+    assert result.update["approval_results"] == []
+    assert result.update["log"][0]["forced_report"] is False
+
+
+def test_coder_node_configuration(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run_agent(*args, **kwargs):
+        captured.update(kwargs)
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    cfg = TeamConfig(
+        coder_steps=9,
+        coder_turn_tokens=5000,
+        compact_at=2000,
+    )
+
+    team_module.coder_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response()),
+        cfg,
+    )
+
+    assert captured["max_steps"] == 9
+    assert captured["max_tokens"] == 5000
+    assert captured["compact_at"] == 2000
+    assert captured["verify"] is True
+    assert captured["system_prompt"] == team_module.CODER_PROMPT
+    assert "Fix the bug" in captured["user_extra"]
+
+
+def test_coder_node_remaining_budget(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run_agent(*args, **kwargs):
+        captured.update(kwargs)
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    state = make_worker_state(
+        tmp_path,
+        prompt_tokens=800,
+        completion_tokens=100,
+    )
+
+    cfg = TeamConfig(
+        token_budget=1000,
+        coder_turn_tokens=500,
+    )
+
+    team_module.coder_node(
+        state,
+        FakeLLM(make_response()),
+        cfg,
+    )
+
+    assert captured["max_tokens"] == 100
+
+
+def test_coder_node_forced_report(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            stop="max_steps",
+            content="Incomplete work",
+        )
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    llm = FakeLLM(make_response("Forced Coder report"))
+
+    result = team_module.coder_node(
+        make_worker_state(tmp_path),
+        llm,
+        TeamConfig(),
+    )
+
+    assert result.update["coder_report"] == (
+        "[max_steps] Forced Coder report"
+    )
+
+    # Agent usage: 100 + 20
+    # Reporting usage: 100 + 20
+    assert result.update["prompt_tokens"] == 200
+    assert result.update["completion_tokens"] == 40
+    assert result.update["log"][0]["forced_report"] is True
+
+
+def test_coder_node_no_budget_for_report(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            stop="token_budget",
+            content="Partial report",
+            prompt_tokens=80,
+            completion_tokens=20,
+        )
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    def forbidden_llm(*args, **kwargs):
+        pytest.fail("No reporting budget remains")
+
+    result = team_module.coder_node(
+        make_worker_state(tmp_path),
+        forbidden_llm,
+        TeamConfig(token_budget=100),
+    )
+
+    assert result.update["coder_report"] == (
+        "[token_budget] Partial report"
+    )
+    assert result.update["prompt_tokens"] == 80
+    assert result.update["completion_tokens"] == 20
+    assert result.update["log"][0]["forced_report"] is False
+
+
+def test_coder_node_routes_to_approval(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        box = kwargs["tools"]
+
+        box.call(
+            "run_shell",
+            {"command": "example command"},
+        )
+
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    cfg = TeamConfig(
+        shell_tool=True,
+        least_privilege=False,
+        approval_gate=True,
+    )
+
+    result = team_module.coder_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response()),
+        cfg,
+    )
+
+    assert result.goto == "approval"
+
+    assert result.update["pending"] == [
+        {
+            "tool": "run_shell",
+            "args": {"command": "example command"},
+        }
+    ]
+
+    assert result.update["shell_log"] == []
+
+
+def test_coder_node_records_shell(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        kwargs["tools"].call(
+            "run_shell",
+            {"command": "example command"},
+        )
+
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    cfg = TeamConfig(
+        shell_tool=True,
+        least_privilege=False,
+        approval_gate=False,
+    )
+
+    result = team_module.coder_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response()),
+        cfg,
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["pending"] == []
+    assert result.update["shell_log"] == ["example command"]
+
+
+def test_coder_node_receives_context(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run_agent(*args, **kwargs):
+        captured.update(kwargs)
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    state = make_worker_state(
+        tmp_path,
+        tester_report="TESTER FAILURE",
+        gate_report="GATE FAILURE",
+        approval_results=["REQUEST DENIED"],
+    )
+
+    team_module.coder_node(
+        state,
+        FakeLLM(make_response()),
+        TeamConfig(),
+    )
+
+    context = captured["user_extra"]
+
+    assert "Fix the bug" in context
+    assert "TESTER FAILURE" in context
+    assert "GATE FAILURE" in context
+    assert "REQUEST DENIED" in context
+
+
+@pytest.mark.parametrize(
+    "verdict",
+    ["VERDICT: PASS", "VERDICT: FAIL"],
+)
+def test_tester_node_normal_turn(
+    monkeypatch, tmp_path, verdict
+):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(content=verdict)
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    result = team_module.tester_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response()),
+        TeamConfig(),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["tester_report"] == verdict
+    assert result.update["prompt_tokens"] == 100
+    assert result.update["completion_tokens"] == 20
+    assert result.update["log"][0]["forced_report"] is False
+
+
+def test_tester_node_configuration(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run_agent(*args, **kwargs):
+        captured.update(kwargs)
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    cfg = TeamConfig(
+        tester_steps=4,
+        tester_turn_tokens=3000,
+        compact_at=1500,
+    )
+
+    team_module.tester_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response()),
+        cfg,
+    )
+
+    assert captured["max_steps"] == 4
+    assert captured["max_tokens"] == 3000
+    assert captured["compact_at"] == 1500
+    assert captured["verify"] is False
+    assert captured["system_prompt"] == team_module.TESTER_PROMPT
+    assert set(captured["tools"].names) == set(READ_ONLY)
+    assert "Fix the bug" in captured["user_extra"]
+
+
+def test_tester_node_remaining_budget(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_run_agent(*args, **kwargs):
+        captured.update(kwargs)
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    state = make_worker_state(
+        tmp_path,
+        prompt_tokens=700,
+        completion_tokens=200,
+    )
+
+    cfg = TeamConfig(
+        token_budget=1000,
+        tester_turn_tokens=500,
+    )
+
+    team_module.tester_node(
+        state,
+        FakeLLM(make_response()),
+        cfg,
+    )
+
+    assert captured["max_tokens"] == 100
+
+
+def test_tester_node_forced_report(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            stop="max_steps",
+            content="Still investigating",
+        )
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    llm = FakeLLM(
+        make_response("VERDICT: FAIL\nBug remains")
+    )
+
+    result = team_module.tester_node(
+        make_worker_state(tmp_path),
+        llm,
+        TeamConfig(),
+    )
+
+    assert result.update["tester_report"] == (
+        "VERDICT: FAIL\nBug remains"
+    )
+
+    assert result.update["prompt_tokens"] == 200
+    assert result.update["completion_tokens"] == 40
+    assert result.update["log"][0]["forced_report"] is True
+
+
+def test_tester_node_empty_forced_report(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            stop="max_steps",
+            content="VERDICT: FAIL",
+        )
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    result = team_module.tester_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response("")),
+        TeamConfig(),
+    )
+
+    # Fall back to the last assistant message.
+    assert result.update["tester_report"] == "VERDICT: FAIL"
+
+    # The empty reporting call still consumed tokens.
+    assert result.update["prompt_tokens"] == 200
+    assert result.update["completion_tokens"] == 40
+    assert result.update["log"][0]["forced_report"] is False
+
+
+def test_tester_node_no_budget_for_report(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            stop="token_budget",
+            content="VERDICT: FAIL",
+            prompt_tokens=80,
+            completion_tokens=20,
+        )
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    def forbidden_llm(*args, **kwargs):
+        pytest.fail("No reporting budget remains")
+
+    result = team_module.tester_node(
+        make_worker_state(tmp_path),
+        forbidden_llm,
+        TeamConfig(token_budget=100),
+    )
+
+    assert result.update["tester_report"] == "VERDICT: FAIL"
+    assert result.update["prompt_tokens"] == 80
+    assert result.update["completion_tokens"] == 20
+    assert result.update["log"][0]["forced_report"] is False
+
+
+def test_tester_node_no_assistant_message(monkeypatch, tmp_path):
+    def fake_run_agent(*args, **kwargs):
+        record = make_worker_record(stop="llm_error")
+        record["messages"] = [
+            {"role": "system", "content": "Instructions"}
+        ]
+        return record
+
+    monkeypatch.setattr(
+        team_module, "run_agent", fake_run_agent
+    )
+
+    result = team_module.tester_node(
+        make_worker_state(tmp_path),
+        FakeLLM(make_response()),
+        TeamConfig(),
+    )
+
+    assert result.update["tester_report"] == ""
+    assert result.goto == "supervisor"

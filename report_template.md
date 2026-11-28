@@ -34,7 +34,7 @@ Local MCP validation: pending.
 
 Experimental results: pending.
 ---
-
+ocal implementation validation was conducted using Python 3.11.9 and pytest. All 87 regression tests passed, comprising 36 custom tests for tool operations and context management, seven provided Section A smoke tests, and 44 custom tests for supervisor routing, forced reporting, approval classification, and gated tool execution. The tests covered budget exhaustion, invalid handoffs, model exceptions, path normalization, and interception of risky tool requests.
 ## R2. Verification (A4)
 
 *`solo` against `solo_noverify`: is the verification gate worth its cost?*
@@ -52,11 +52,9 @@ Paired solve-rate difference [95% CI] (`solo_vs_solo_noverify` in `summary.json`
 
 ## R3. Team design (B1)
 
-*What you changed in `TeamConfig`, the prompts or the context each worker receives, and why.*
+The Coder and Tester nodes reuse the single-agent execution loop developed in Section A, avoiding duplicated agent implementations. Their behavior is differentiated through role-specific prompts, tool permissions, verification settings, and execution budgets. The Coder is responsible for repository modifications and test-driven repair, whereas the Tester independently diagnoses failures without modifying source files.
 
-| Change | Before | After | What you measured |
-|---|---|---|---|
-| | | | |
+Both workers operate under individual turn limits constrained by the remaining global team budget. When a worker reaches its execution cap, an additional tool-free reporting call is permitted if the global budget allows it. Token consumption from both the original execution and the reporting call is incorporated into the shared team state. This design allows the Supervisor to receive actionable reports even when workers cannot complete their assigned tasks within a single turn.
 
 *What you observed:*
 
@@ -78,6 +76,9 @@ Paired solve-rate difference [95% CI] (`solo_vs_solo_noverify` in `summary.json`
 *Your conclusion, in one paragraph, and how sure you are of it:*
 
 ---
+Least privilege was implemented through role-specific toolboxes. The Tester receives only read-only tool specifications and corresponding function implementations, preventing access to editing and shell operations. The Coder receives the standard coding tools, with shell availability controlled by the experimental configuration. A recording wrapper captures commands reaching the simulated shell honeypot, while an optional approval wrapper intercepts risky requests before execution. These mechanisms allow the effects of least privilege and human approval to be evaluated separately.
+
+We will add the quantitative security results after running the experiments.
 
 ## R5. Break it (B3)
 

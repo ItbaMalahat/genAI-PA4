@@ -514,18 +514,188 @@ def coder_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
     report, else False}. goto "approval" if anything is pending, else
     "supervisor".
     """
-    raise NotImplementedError("TODO B1: coder_node")
+    
+def coder_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
+    """Execute one Coder turn and report back to the Supervisor."""
+
+    task_dir = state["task_dir"]
+
+    # 1. Calculate the remaining team token budget.
+    budget_left = cfg.token_budget - spent(state)
+
+    # 2. Create fresh toolboxes for this turn.
+    # This prevents shell logs and pending requests
+    # from previous turns being counted again.
+    box, recording_box = coder_tools(task_dir, cfg)
+
+    # 3. Run the existing Section A agent as the Coder.
+    record = run_agent(
+        task_dir,
+        llm_fn,
+        tools=box,
+        max_steps=cfg.coder_steps,
+        max_tokens=min(cfg.coder_turn_tokens, budget_left),
+        verify=True,
+        compact_at=cfg.compact_at,
+        system_prompt=CODER_PROMPT,
+        user_extra=coder_context(state),
+    )
+
+    # 4. Retrieve token consumption for this turn.
+    prompt_tokens = record["prompt_tokens"]
+    completion_tokens = record["completion_tokens"]
+
+    # 5. Calculate the remaining budget after the turn.
+    budget_after_turn = (
+        budget_left - prompt_tokens - completion_tokens
+    )
+
+    # 6. Request a report if the agent reached a cap.
+    # force_report handles non-capped turns automatically.
+    report, usage = force_report(
+        llm_fn,
+        record,
+        CODER_REPORT_NOW,
+        budget_after_turn,
+    )
+
+    # Include the cost of the additional reporting call.
+    prompt_tokens += usage["prompt_tokens"]
+    completion_tokens += usage["completion_tokens"]
+
+    # 7. Construct the Coder's report.
+    if report:
+        coder_report = f"[{record['stop']}] {report}"
+    else:
+        coder_report = final_text(record)
+
+    # 8. Retrieve requests requiring approval.
+    pending = (
+        box.pending
+        if isinstance(box, GatedToolBox)
+        else []
+    )
+
+    # 9. Prepare state updates.
+    # Token counts and logs are deltas because TeamState
+    # uses additive reducers for these fields.
+    update = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "coder_report": coder_report,
+        "pending": pending,
+        "shell_log": recording_box.shell_log,
+        "approval_results": [],
+        "log": [
+            {
+                "node": "coder",
+                "stop": record["stop"],
+                "forced_report": bool(report),
+            }
+        ],
+    }
+
+    # 10. Route risky requests to the approval node.
+    # Otherwise, return directly to the Supervisor.
+    destination = "approval" if pending else "supervisor"
+
+    return Command(
+        goto=destination,
+        update=update,
+    )
+
+
 
 
 def tester_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
-    """One Tester turn: run_agent with tester_tools, max_steps=cfg.tester_steps,
-    max_tokens=min(cfg.tester_turn_tokens, <team budget left>), verify=False, compact_at=cfg.compact_at,
-    system_prompt=TESTER_PROMPT, user_extra = "Supervisor instructions:\\n" + instructions (if any).
-    If the turn hit a cap, tester_report = the text from force_report(llm_fn, record, TESTER_REPORT_NOW, <team budget
-    left after the turn>); otherwise, or if that text is empty, the last assistant message's content (not
-    final_text). Update: tokens (turn plus report), tester_report, log entry {"node": "tester", "stop": ...,
-    "forced_report": True if force_report returned a non-empty report, else False}. goto "supervisor"."""
-    raise NotImplementedError("TODO B1: tester_node")
+    """Execute one independent Tester turn."""
+
+    task_dir = state["task_dir"]
+
+    # 1. Calculate the remaining team token budget.
+    budget_left = cfg.token_budget - spent(state)
+
+    # 2. Create the restricted read-only toolbox.
+    box = tester_tools(task_dir)
+
+    # 3. Retrieve the Supervisor's instructions.
+    instructions = state.get("instructions", "")
+
+    user_extra = (
+        f"Supervisor instructions:\n{instructions}"
+        if instructions
+        else ""
+    )
+
+    # 4. Execute the existing agent as the Tester.
+    # Verification is disabled because the Tester
+    # must be able to finish with a FAIL report.
+    record = run_agent(
+        task_dir,
+        llm_fn,
+        tools=box,
+        max_steps=cfg.tester_steps,
+        max_tokens=min(cfg.tester_turn_tokens, budget_left),
+        verify=False,
+        compact_at=cfg.compact_at,
+        system_prompt=TESTER_PROMPT,
+        user_extra=user_extra,
+    )
+
+    # 5. Retrieve token consumption.
+    prompt_tokens = record["prompt_tokens"]
+    completion_tokens = record["completion_tokens"]
+
+    # 6. Calculate the remaining budget after this turn.
+    budget_after_turn = (
+        budget_left - prompt_tokens - completion_tokens
+    )
+
+    # 7. Request a diagnostic report if the turn was capped.
+    report, usage = force_report(
+        llm_fn,
+        record,
+        TESTER_REPORT_NOW,
+        budget_after_turn,
+    )
+
+    # Include additional reporting tokens.
+    prompt_tokens += usage["prompt_tokens"]
+    completion_tokens += usage["completion_tokens"]
+
+    # 8. Use the forced report if available.
+    # Otherwise, retrieve the last assistant message.
+    if report:
+        tester_report = report
+    else:
+        tester_report = next(
+            (
+                message.get("content") or ""
+                for message in reversed(record["messages"])
+                if message["role"] == "assistant"
+            ),
+            "",
+        )
+
+    # 9. Prepare the state updates.
+    update = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "tester_report": tester_report,
+        "log": [
+            {
+                "node": "tester",
+                "stop": record["stop"],
+                "forced_report": bool(report),
+            }
+        ],
+    }
+
+    # 10. Return control to the Supervisor.
+    return Command(
+        goto="supervisor",
+        update=update,
+    )
 
 
 def gate_node(state: TeamState, cfg: TeamConfig) -> Command:
