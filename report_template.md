@@ -35,6 +35,7 @@ Local MCP validation: pending.
 Experimental results: pending.
 ---
 ocal implementation validation was conducted using Python 3.11.9 and pytest. All 87 regression tests passed, comprising 36 custom tests for tool operations and context management, seven provided Section A smoke tests, and 44 custom tests for supervisor routing, forced reporting, approval classification, and gated tool execution. The tests covered budget exhaustion, invalid handoffs, model exceptions, path normalization, and interception of risky tool requests.
+The completed implementation was validated locally using Python 3.11.9 and pytest. All 215 tests passed, including 205 custom regression and integration tests and all 10 instructor-provided smoke tests. The tests covered tool operations, context management, multi-agent orchestration, verification, approval mechanisms, checkpoint recovery, reliability metrics, and matched-budget execution. No unimplemented function placeholders remained in the six required implementation files
 ## R2. Verification (A4)
 
 *`solo` against `solo_noverify`: is the verification gate worth its cost?*
