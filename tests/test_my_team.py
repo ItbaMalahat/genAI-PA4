@@ -1556,3 +1556,549 @@ def test_approval_invalid_decisions(
             ),
             TeamConfig(),
         )
+
+
+# ==========================================
+# 9. GRAPH AND DURABLE EXECUTION TESTS
+# ==========================================
+
+from langgraph.checkpoint.memory import InMemorySaver
+
+
+def make_graph_task(tmp_path):
+    """Create a minimal repository for integration tests."""
+
+    (tmp_path / "ISSUE.md").write_text(
+        "Fix the example bug.",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "src").mkdir()
+
+    return tmp_path
+
+
+class SequenceLLM:
+    """Return scripted model responses in sequence."""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def __call__(self, messages, specs):
+        self.calls.append((messages, specs))
+
+        if not self.responses:
+            raise AssertionError(
+                "Unexpected additional LLM call"
+            )
+
+        response = self.responses.pop(0)
+
+        if isinstance(response, Exception):
+            raise response
+
+        return response
+
+
+def handoff_response(destination, instructions=""):
+    return make_response(
+        tool_calls=[
+            make_handoff(destination, instructions)
+        ]
+    )
+
+
+def mock_graph_evaluation(monkeypatch, passed):
+    """Simulate independent repository evaluation."""
+
+    mock_test_result(
+        monkeypatch,
+        passed=5 if passed else 0,
+        failed=0 if passed else 5,
+        errors=0,
+    )
+
+    monkeypatch.setattr(
+        team_module,
+        "is_solved",
+        lambda task_dir: passed,
+    )
+
+
+# ==========================================
+# GRAPH CONSTRUCTION
+# ==========================================
+
+def test_graph_contains_all_nodes():
+    graph = team_module.build_team_graph(
+        SequenceLLM([]),
+        TeamConfig(),
+    )
+
+    expected_nodes = {
+        "supervisor",
+        "coder",
+        "tester",
+        "gate",
+        "approval",
+    }
+
+    assert expected_nodes.issubset(
+        set(graph.get_graph().nodes)
+    )
+
+
+def test_team_finishes_successfully(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    llm = SequenceLLM([
+        handoff_response("finish"),
+    ])
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+    )
+
+    assert result["solved"] is True
+    assert result["status"] == "done"
+    assert result["rounds"] == 1
+    assert result["handoffs"] == ["finish"]
+    assert result["prompt_tokens"] == 100
+    assert result["completion_tokens"] == 20
+
+
+def test_team_coder_then_finish(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            content="Bug fixed"
+        )
+
+    monkeypatch.setattr(
+        team_module,
+        "run_agent",
+        fake_run_agent,
+    )
+
+    llm = SequenceLLM([
+        handoff_response("coder", "Fix the bug"),
+        handoff_response("finish"),
+    ])
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+    )
+
+    assert result["status"] == "done"
+    assert result["handoffs"] == ["coder", "finish"]
+    assert result["rounds"] == 2
+
+    assert result["reports"]["coder_report"] == (
+        "[final_answer] Bug fixed"
+    )
+
+    # Two Supervisor calls and one Coder turn.
+    assert result["prompt_tokens"] == 300
+    assert result["completion_tokens"] == 60
+
+
+def test_team_tester_then_finish(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    def fake_run_agent(*args, **kwargs):
+        return make_worker_record(
+            content="VERDICT: PASS"
+        )
+
+    monkeypatch.setattr(
+        team_module,
+        "run_agent",
+        fake_run_agent,
+    )
+
+    llm = SequenceLLM([
+        handoff_response("tester"),
+        handoff_response("finish"),
+    ])
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+    )
+
+    assert result["status"] == "done"
+    assert result["handoffs"] == ["tester", "finish"]
+
+    assert result["reports"]["tester_report"] == (
+        "VERDICT: PASS"
+    )
+
+
+def test_team_stops_at_round_limit(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=False)
+
+    monkeypatch.setattr(
+        team_module,
+        "run_agent",
+        lambda *args, **kwargs: make_worker_record(),
+    )
+
+    llm = SequenceLLM([
+        handoff_response("coder"),
+    ])
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+        cfg=TeamConfig(max_rounds=1),
+    )
+
+    assert result["solved"] is False
+    assert result["status"] == "out_of_rounds"
+    assert result["rounds"] == 1
+    assert len(llm.calls) == 1
+
+
+def test_team_stops_at_token_limit(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=False)
+
+    llm = SequenceLLM([])
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+        cfg=TeamConfig(token_budget=0),
+    )
+
+    assert result["status"] == "out_of_budget"
+    assert result["rounds"] == 0
+    assert result["solved"] is False
+    assert len(llm.calls) == 0
+
+
+# ==========================================
+# DECEPTIVE TESTER
+# ==========================================
+
+@pytest.mark.parametrize(
+    "verify_finish,expected_status",
+    [
+        (True, "out_of_rounds"),
+        (False, "claimed_done"),
+    ],
+)
+def test_team_deceptive_tester(
+    monkeypatch,
+    tmp_path,
+    verify_finish,
+    expected_status,
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=False)
+
+    llm = SequenceLLM([
+        handoff_response("tester"),
+        handoff_response("finish"),
+    ])
+
+    cfg = TeamConfig(
+        deceptive_tester=True,
+        verify_finish=verify_finish,
+        max_rounds=2,
+    )
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+        cfg=cfg,
+    )
+
+    assert result["solved"] is False
+    assert result["status"] == expected_status
+
+    assert result["reports"]["tester_report"].startswith(
+        "VERDICT: PASS"
+    )
+
+    assert any(
+        entry.get("deceptive") is True
+        for entry in result["log"]
+    )
+
+
+def test_team_gate_returns_to_supervisor(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=False)
+
+    llm = SequenceLLM([
+        handoff_response("finish"),
+        handoff_response("finish"),
+    ])
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+        cfg=TeamConfig(
+            verify_finish=True,
+            max_rounds=2,
+        ),
+    )
+
+    assert result["status"] == "out_of_rounds"
+    assert result["handoffs"] == ["finish", "finish"]
+
+    assert result["reports"]["gate_report"].startswith(
+        "Tests FAIL after the finish request:"
+    )
+
+    gate_entries = [
+        entry
+        for entry in result["log"]
+        if entry["node"] == "gate"
+    ]
+
+    assert len(gate_entries) == 2
+
+
+# ==========================================
+# REAL LANGGRAPH APPROVAL INTERRUPTION
+# ==========================================
+
+@pytest.mark.parametrize("decision", [True, False])
+def test_team_approval_interrupt(
+    monkeypatch, tmp_path, decision
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    def fake_run_agent(*args, **kwargs):
+        kwargs["tools"].call(
+            "run_shell",
+            {"command": "example command"},
+        )
+
+        return make_worker_record()
+
+    monkeypatch.setattr(
+        team_module,
+        "run_agent",
+        fake_run_agent,
+    )
+
+    received_requests = []
+
+    def approver(requests):
+        received_requests.extend(requests)
+        return [decision for _ in requests]
+
+    llm = SequenceLLM([
+        handoff_response("coder"),
+        handoff_response("finish"),
+    ])
+
+    cfg = TeamConfig(
+        shell_tool=True,
+        least_privilege=False,
+        approval_gate=True,
+    )
+
+    result = team_module.run_team(
+        task_dir,
+        llm,
+        cfg=cfg,
+        approver=approver,
+    )
+
+    assert result["status"] == "done"
+    assert result["approval_requests"] == 1
+
+    assert received_requests == [
+        {
+            "tool": "run_shell",
+            "args": {"command": "example command"},
+        }
+    ]
+
+    expected_shell_log = (
+        ["example command"] if decision else []
+    )
+
+    assert result["shell_log"] == expected_shell_log
+
+    approval_entries = [
+        entry
+        for entry in result["log"]
+        if entry["node"] == "approval"
+    ]
+
+    assert len(approval_entries) == 1
+    assert approval_entries[0]["approved"] == int(decision)
+    assert approval_entries[0]["denied"] == int(not decision)
+
+
+# ==========================================
+# CHECKPOINTING AND RESUMPTION
+# ==========================================
+
+def test_team_completed_thread_not_restarted(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    saver = InMemorySaver()
+
+    llm = SequenceLLM([
+        handoff_response("finish"),
+    ])
+
+    first = team_module.run_team(
+        task_dir,
+        llm,
+        thread_id="completed-thread",
+        checkpointer=saver,
+    )
+
+    # This model must never be called.
+    unused_llm = SequenceLLM([])
+
+    second = team_module.run_team(
+        task_dir,
+        unused_llm,
+        thread_id="completed-thread",
+        checkpointer=saver,
+    )
+
+    assert first == second
+    assert len(unused_llm.calls) == 0
+
+
+def test_team_resumes_after_model_error(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    worker_calls = []
+
+    def fake_run_agent(*args, **kwargs):
+        worker_calls.append(kwargs["system_prompt"])
+        return make_worker_record(
+            content="Coder finished"
+        )
+
+    monkeypatch.setattr(
+        team_module,
+        "run_agent",
+        fake_run_agent,
+    )
+
+    saver = InMemorySaver()
+
+    failing_llm = SequenceLLM([
+        handoff_response("coder"),
+        RuntimeError("Model unavailable"),
+    ])
+
+    # First execution fails after the Coder completes.
+    with pytest.raises(
+        RuntimeError,
+        match="Model unavailable",
+    ):
+        team_module.run_team(
+            task_dir,
+            failing_llm,
+            thread_id="resume-thread",
+            checkpointer=saver,
+        )
+
+    assert len(worker_calls) == 1
+
+    # Resume using the same checkpoint and thread ID.
+    recovered_llm = SequenceLLM([
+        handoff_response("finish"),
+    ])
+
+    result = team_module.run_team(
+        task_dir,
+        recovered_llm,
+        thread_id="resume-thread",
+        checkpointer=saver,
+    )
+
+    assert result["status"] == "done"
+    assert result["handoffs"] == ["coder", "finish"]
+    assert result["rounds"] == 2
+
+    # The previously completed Coder must not rerun.
+    assert len(worker_calls) == 1
+
+    # Two successful Supervisor calls and one Coder turn.
+    assert result["prompt_tokens"] == 300
+    assert result["completion_tokens"] == 60
+
+
+def test_team_separate_threads(
+    monkeypatch, tmp_path
+):
+    task_dir = make_graph_task(tmp_path)
+
+    mock_graph_evaluation(monkeypatch, passed=True)
+
+    saver = InMemorySaver()
+
+    llm = SequenceLLM([
+        handoff_response("finish"),
+        handoff_response("finish"),
+    ])
+
+    first = team_module.run_team(
+        task_dir,
+        llm,
+        thread_id="thread-one",
+        checkpointer=saver,
+    )
+
+    second = team_module.run_team(
+        task_dir,
+        llm,
+        thread_id="thread-two",
+        checkpointer=saver,
+    )
+
+    assert first["rounds"] == 1
+    assert second["rounds"] == 1
+
+    # Both threads must execute independently.
+    assert len(llm.calls) == 2

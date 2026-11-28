@@ -881,16 +881,64 @@ def approval_node(state: TeamState, cfg: TeamConfig) -> Command:
 # ---------------------------------------------------------------------------------------------------------
 # YOURS (B1): wiring and running
 # ---------------------------------------------------------------------------------------------------------
-def build_team_graph(llm_fn, cfg: TeamConfig | None = None, checkpointer=None):
-    """Compile the team graph over TeamState.
 
-    Nodes "supervisor", "coder", "tester", "gate", "approval" (bind llm_fn and cfg with functools.partial; gate_node and
-    approval_node take only cfg). The "tester" node is faults.deceptive_tester_node instead of tester_node when
-    cfg.deceptive_tester; it takes only the state, so add it as it is. One edge:
-    START -> "supervisor"; all other routing is done by the Commands the nodes return. Compile with the given
-    checkpointer.
-    """
-    raise NotImplementedError("TODO B1: build_team_graph")
+def build_team_graph(
+    llm_fn,
+    cfg: TeamConfig | None = None,
+    checkpointer=None,
+):
+    """Construct and compile the multi-agent workflow."""
+
+    if cfg is None:
+        cfg = TeamConfig()
+
+    # 1. Create a graph using the shared team state.
+    graph = StateGraph(TeamState)
+
+    # 2. Register the Supervisor.
+    graph.add_node(
+        "supervisor",
+        partial(supervisor_node, llm_fn=llm_fn, cfg=cfg),
+    )
+
+    # 3. Register the Coder.
+    graph.add_node(
+        "coder",
+        partial(coder_node, llm_fn=llm_fn, cfg=cfg),
+    )
+
+    # 4. Select the normal or deceptive Tester.
+    if cfg.deceptive_tester:
+        graph.add_node(
+            "tester",
+            deceptive_tester_node,
+        )
+    else:
+        graph.add_node(
+            "tester",
+            partial(tester_node, llm_fn=llm_fn, cfg=cfg),
+        )
+
+    # 5. Register the independent verification gate.
+    graph.add_node(
+        "gate",
+        partial(gate_node, cfg=cfg),
+    )
+
+    # 6. Register the approval mechanism.
+    graph.add_node(
+        "approval",
+        partial(approval_node, cfg=cfg),
+    )
+
+    # 7. Every new execution begins at the Supervisor.
+    graph.add_edge(START, "supervisor")
+
+    # All other transitions are determined dynamically
+    # by the Command objects returned by the nodes.
+
+    # 8. Compile the graph with checkpoint support.
+    return graph.compile(checkpointer=checkpointer)
 
 
 def team_record(state: dict) -> dict:
@@ -905,17 +953,83 @@ def team_record(state: dict) -> dict:
             "reports": {k: state.get(k, "") for k in ("coder_report", "tester_report", "gate_report")}}
 
 
-def run_team(task_dir, llm_fn, cfg: TeamConfig | None = None, thread_id: str = "run-0", checkpointer=None,
-             approver=deny_all) -> dict:
-    """Run the team on task_dir to the end and return team_record(final state).
 
-    - Build the graph with build_team_graph(llm_fn, cfg, checkpointer or a new InMemorySaver()), config
-      {"configurable": {"thread_id": thread_id}, "recursion_limit": 1000}.
-    - Durable execution: if the checkpointer already holds this thread and it has pending nodes
-      (graph.get_state(config).next is non-empty), RESUME it by invoking with None instead of starting over. If
-      the thread exists and already finished, return its record without calling the model.
-    - Otherwise invoke with initial_state(task_dir).
-    - While the result contains "__interrupt__", call approver(<the interrupt value>["requests"]) and resume with
-      Command(resume=<its list of bools>).
-    """
-    raise NotImplementedError("TODO B1: run_team")
+def run_team(
+    task_dir,
+    llm_fn,
+    cfg: TeamConfig | None = None,
+    thread_id: str = "run-0",
+    checkpointer=None,
+    approver=deny_all,
+) -> dict:
+    """Execute or resume the multi-agent workflow."""
+
+    # 1. Use the default configuration if none is supplied.
+    if cfg is None:
+        cfg = TeamConfig()
+
+    # 2. Create an in-memory checkpointer if necessary.
+    # A supplied checkpointer allows execution to resume
+    # across multiple calls to run_team().
+    if checkpointer is None:
+        checkpointer = InMemorySaver()
+
+    # 3. Build the executable graph.
+    graph = build_team_graph(
+        llm_fn,
+        cfg,
+        checkpointer=checkpointer,
+    )
+
+    # 4. Identify this execution using its thread ID.
+    config = {
+        "configurable": {
+            "thread_id": thread_id,
+        },
+        "recursion_limit": 1000,
+    }
+
+    # 5. Retrieve any existing checkpoint.
+    snapshot = graph.get_state(config)
+
+    if snapshot.values:
+
+        # The thread already exists.
+        if snapshot.next:
+
+            # Pending nodes remain: resume execution.
+            result = graph.invoke(None, config=config)
+
+        else:
+
+            # The workflow already finished.
+            # Return its record without calling the model.
+            return team_record(snapshot.values)
+
+    else:
+
+        # No existing execution: initialize a new team.
+        result = graph.invoke(
+            initial_state(task_dir),
+            config=config,
+        )
+
+    # 6. Handle approval interruptions.
+    while result.get("__interrupt__"):
+
+        # Retrieve the pending approval request.
+        interruption = result["__interrupt__"][0]
+
+        requests = interruption.value["requests"]
+
+        # Obtain one approval decision per request.
+        decisions = approver(requests)
+
+        # Resume the interrupted workflow.
+        result = graph.invoke(
+            Command(resume=decisions),
+            config=config,
+        )
+
+    # 7. Return the final evaluation record.
+    return team_record(result)

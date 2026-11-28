@@ -51,13 +51,9 @@ Paired solve-rate difference [95% CI] (`solo_vs_solo_noverify` in `summary.json`
 ---
 
 ## R3. Team design (B1)
+The multi-agent architecture was implemented as a LangGraph state machine with five nodes: Supervisor, Coder, Tester, independent verification gate, and approval handler. Routing is performed dynamically through commands returned by individual nodes. Shared state contains worker reports, token consumption, approval decisions, and execution logs.
 
-The Coder and Tester nodes reuse the single-agent execution loop developed in Section A, avoiding duplicated agent implementations. Their behavior is differentiated through role-specific prompts, tool permissions, verification settings, and execution budgets. The Coder is responsible for repository modifications and test-driven repair, whereas the Tester independently diagnoses failures without modifying source files.
-
-Both workers operate under individual turn limits constrained by the remaining global team budget. When a worker reaches its execution cap, an additional tool-free reporting call is permitted if the global budget allows it. Token consumption from both the original execution and the reporting call is incorporated into the shared team state. This design allows the Supervisor to receive actionable reports even when workers cannot complete their assigned tasks within a single turn.
-
-*What you observed:*
-
+Checkpointing enables execution to resume following a model exception without restarting previously completed worker turns. Thread identifiers distinguish separate executions, while additive state reducers accumulate token consumption and execution logs across nodes. The implementation uses an in-memory checkpointer, meaning that recovery is supported within the lifetime of the Python process but does not provide persistent recovery after process termination
 ---
 
 ## R4. Is the team worth it? (B2)
