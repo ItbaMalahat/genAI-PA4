@@ -27,16 +27,51 @@ from .tasks import fresh_copy
 # ---------------------------------------------------------------------------------------------------------
 # YOURS: reliability metrics for one task.
 # ---------------------------------------------------------------------------------------------------------
+
 def pass_at_k(n: int, c: int, k: int) -> float:
-    """Unbiased pass@k for one task with c successes in n tries: 1 - C(n-c, k) / C(n, k).
-    1.0 when n - c < k. Raise ValueError unless 0 <= c <= n and 1 <= k <= n."""
-    raise NotImplementedError("TODO B2: pass_at_k")
+    """Probability that at least one of k attempts succeeds."""
+
+    # Validate the number of attempts and successes.
+    if not (0 <= c <= n and 1 <= k <= n):
+        raise ValueError(
+            "Expected 0 <= c <= n and 1 <= k <= n"
+        )
+
+    # Number of unsuccessful attempts.
+    failures = n - c
+
+    # If there are fewer than k failures,
+    # selecting k attempts guarantees a success.
+    if failures < k:
+        return 1.0
+
+    # Probability that every selected attempt fails.
+    probability_all_fail = (
+        comb(failures, k) / comb(n, k)
+    )
+
+    # Complement: at least one attempt succeeds.
+    return 1.0 - probability_all_fail
+
+
 
 
 def pass_hat_k(n: int, c: int, k: int) -> float:
-    """pass^k for one task: the probability that k tries drawn without replacement from the n all succeed,
-    C(c, k) / C(n, k). Same ValueError rules as pass_at_k."""
-    raise NotImplementedError("TODO B2: pass_hat_k")
+    """Probability that all k selected attempts succeed."""
+
+    # Apply the same validation rules as pass_at_k.
+    if not (0 <= c <= n and 1 <= k <= n):
+        raise ValueError(
+            "Expected 0 <= c <= n and 1 <= k <= n"
+        )
+
+    # It is impossible to select k successful attempts
+    # if fewer than k successful attempts exist.
+    if c < k:
+        return 0.0
+
+    # Successful combinations divided by all combinations.
+    return comb(c, k) / comb(n, k)
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -80,17 +115,90 @@ def paired_comparison(a: dict, b: dict) -> dict:
 # ---------------------------------------------------------------------------------------------------------
 # YOURS: the matched-budget baseline
 # ---------------------------------------------------------------------------------------------------------
-def matched_budget_solo(task_root, task: str, llm_fn, token_budget: int, work_dir, max_attempts: int = 20,
-                        **agent_kwargs) -> dict:
-    """Best-of-N solo baseline at a token budget.
 
-    Run independent solo attempts, each on a fresh copy (fresh_copy(task_root, task, work_dir / f"attempt_{i}")),
-    one after another, until one is solved, the budget is spent, or max_attempts is reached. Each attempt gets
-    max_tokens = the budget left (pass it to run_agent along with agent_kwargs). Stop before an attempt when no
-    budget is left. Return {"task", "solved" (any attempt solved), "attempts", "prompt_tokens",
-    "completion_tokens" (totals over attempts), "records" (the run_agent records without their "messages")}.
-    """
-    raise NotImplementedError("TODO B2: matched_budget_solo")
+def matched_budget_solo(
+    task_root,
+    task: str,
+    llm_fn,
+    token_budget: int,
+    work_dir,
+    max_attempts: int = 20,
+    **agent_kwargs,
+) -> dict:
+    """Run independent solo attempts under a shared budget."""
+
+    work_dir = Path(work_dir)
+
+    # 1. Initialize cumulative statistics.
+    prompt_tokens = 0
+    completion_tokens = 0
+    attempts = 0
+    solved = False
+    records = []
+
+    # 2. Run at most max_attempts independent attempts.
+    for i in range(max_attempts):
+
+        # Calculate the remaining shared token budget.
+        budget_left = (
+            token_budget
+            - prompt_tokens
+            - completion_tokens
+        )
+
+        # Do not start another attempt if no budget remains.
+        if budget_left <= 0:
+            break
+
+        # 3. Create a fresh repository for this attempt.
+        # Changes made by previous attempts are discarded.
+        attempt_dir = fresh_copy(
+            task_root,
+            task,
+            work_dir / f"attempt_{i}",
+        )
+
+        # 4. Configure the agent.
+        # The remaining matched budget takes precedence
+        # over any max_tokens supplied in agent_kwargs.
+        kwargs = dict(agent_kwargs)
+        kwargs["max_tokens"] = budget_left
+
+        # 5. Execute one independent solo attempt.
+        record = run_agent(
+            attempt_dir,
+            llm_fn,
+            **kwargs,
+        )
+
+        attempts += 1
+
+        # 6. Accumulate actual token consumption.
+        prompt_tokens += record["prompt_tokens"]
+        completion_tokens += record["completion_tokens"]
+
+        # 7. Store the record without the full transcript.
+        # Do not modify the original record.
+        records.append({
+            key: value
+            for key, value in record.items()
+            if key != "messages"
+        })
+
+        # 8. Stop immediately after a successful attempt.
+        if record["solved"]:
+            solved = True
+            break
+
+    # 9. Return aggregate statistics.
+    return {
+        "task": task,
+        "solved": solved,
+        "attempts": attempts,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "records": records,
+    }
 
 
 # ---------------------------------------------------------------------------------------------------------

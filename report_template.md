@@ -58,12 +58,9 @@ Checkpointing enables execution to resume following a model exception without re
 
 ## R4. Is the team worth it? (B2)
 
-| Configuration | pass@1 [95% CI] | pass@3 | pass^3 | Tokens per attempt | Tokens per solved task |
-|---|---|---|---|---|---|
-| `solo` | | | | | |
-| `team` | | | | | |
-| `solo_matched` | | | | | |
+To evaluate whether multi-agent collaboration provides benefits beyond increased computational expenditure, we implemented a matched-token-budget solo baseline. For each corresponding team run, the solo agent receives the team's observed token expenditure as its total budget. Independent attempts are performed on pristine repository copies until a successful solution is obtained, the available budget is exhausted, or the maximum attempt limit is reached.
 
+Reliability is evaluated using pass@k and pass^k. The former measures the probability of obtaining at least one successful solution across k selected attempts, while the latter measures the probability that all k attempts succeed. Both metrics are aggregated across tasks, with uncertainty estimated using task-level bootstrap confidence intervals. Paired task-level comparisons additionally distinguish improvements, regressions, and ties between configurations.
 | Comparison | Wins / losses / ties | Paired pass@1 difference [95% CI] |
 |---|---|---|
 | `team` vs `solo` | | |
