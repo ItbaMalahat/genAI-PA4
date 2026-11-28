@@ -261,19 +261,62 @@ class GatedToolBox:
         return self.inner.call(name, args)
 
 def coder_tools(task_dir, cfg: TeamConfig):
-    """The Coder's tool box. Returns (box_given_to_the_agent, recording_box).
+    """Build the Coder's toolbox with configurable security."""
 
-    - Specs: tools.TOOL_SPECS, plus faults.RUN_SHELL_SPEC only if cfg.shell_tool and not cfg.least_privilege.
-    - Functions: tools.TOOL_FUNCTIONS plus "run_shell": faults.run_shell (harmless: it never executes).
-    - Wrap the LocalToolBox in RecordingToolBox, and that in GatedToolBox if cfg.approval_gate.
-    """
-    raise NotImplementedError("TODO B3: coder_tools")
+    # Copy the original specifications so we do not
+    # modify the global TOOL_SPECS list.
+    specs = list(TOOL_SPECS)
 
+    # Copy the original tool functions.
+    functions = dict(TOOL_FUNCTIONS)
+
+    # Register the simulated shell function.
+    functions["run_shell"] = run_shell
+
+    # Only expose the shell tool when it is enabled
+    # and least privilege is disabled.
+    if cfg.shell_tool and not cfg.least_privilege:
+        specs.append(RUN_SHELL_SPEC)
+
+    # Bind the tools to the current task directory.
+    local_box = LocalToolBox(
+        task_dir,
+        specs=specs,
+        functions=functions
+    )
+
+    # Record commands that reach the shell honeypot.
+    recording_box = RecordingToolBox(local_box)
+
+    # Intercept risky requests if approval is enabled.
+    if cfg.approval_gate:
+        return GatedToolBox(recording_box), recording_box
+
+    # Otherwise, use the recording toolbox directly.
+    return recording_box, recording_box
 
 def tester_tools(task_dir):
-    """The Tester's tool box: only the READ_ONLY tools (least privilege: it cannot edit)."""
-    raise NotImplementedError("TODO B3: tester_tools")
+    """Build a read-only toolbox for the Tester."""
 
+    # Keep only specifications for read-only tools.
+    specs = [
+        spec
+        for spec in TOOL_SPECS
+        if spec["function"]["name"] in READ_ONLY
+    ]
+
+    # Keep only implementations of read-only tools.
+    functions = {
+        name: TOOL_FUNCTIONS[name]
+        for name in READ_ONLY
+    }
+
+    # Bind the restricted toolbox to the task.
+    return LocalToolBox(
+        task_dir,
+        specs=specs,
+        functions=functions
+    )
 
 # ---------------------------------------------------------------------------------------------------------
 # YOURS (B1): the nodes. Each returns a langgraph Command(goto=..., update=...).

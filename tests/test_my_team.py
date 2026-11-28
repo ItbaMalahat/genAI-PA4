@@ -1,4 +1,3 @@
-
 import json
 import pytest
 
@@ -9,7 +8,13 @@ from pa4.team import (
     supervisor_node,
     TeamConfig,
     HANDOFF_SPEC,
+    coder_tools,
+    tester_tools as build_tester_tools,
+    RecordingToolBox,
+    READ_ONLY,
 )
+
+from pa4.tools import TOOL_SPECS, TOOL_FUNCTIONS
 
 
 # ==========================================
@@ -478,3 +483,201 @@ def test_supervisor_model_error_propagates():
         supervisor_node(
             make_state(), llm, TeamConfig()
         )
+
+# ==========================================
+# 6. CODER AND TESTER TOOLBOX TESTS
+# ==========================================
+
+from pa4.team import (
+    coder_tools,
+    tester_tools,
+    RecordingToolBox,
+    READ_ONLY,
+)
+
+from pa4.tools import TOOL_SPECS, TOOL_FUNCTIONS
+
+
+def test_coder_default_tools(tmp_path):
+    box, recording = coder_tools(
+        tmp_path, TeamConfig()
+    )
+
+    assert set(box.names) == {
+        "list_files",
+        "view_file",
+        "search_code",
+        "edit_file",
+        "edit_lines",
+        "run_tests",
+    }
+
+
+@pytest.mark.parametrize(
+    "shell_tool,least_privilege,expected",
+    [
+        (False, False, False),
+        (False, True, False),
+        (True, False, True),
+        (True, True, False),
+    ],
+)
+def test_coder_shell_availability(
+    tmp_path, shell_tool, least_privilege, expected
+):
+    cfg = TeamConfig(
+        shell_tool=shell_tool,
+        least_privilege=least_privilege,
+    )
+
+    box, _ = coder_tools(tmp_path, cfg)
+
+    assert ("run_shell" in box.names) == expected
+
+
+def test_coder_gate_enabled(tmp_path):
+    cfg = TeamConfig(approval_gate=True)
+
+    box, recording = coder_tools(tmp_path, cfg)
+
+    assert isinstance(box, GatedToolBox)
+    assert isinstance(recording, RecordingToolBox)
+    assert box.inner is recording
+
+
+def test_coder_gate_disabled(tmp_path):
+    cfg = TeamConfig(approval_gate=False)
+
+    box, recording = coder_tools(tmp_path, cfg)
+
+    assert isinstance(box, RecordingToolBox)
+    assert box is recording
+
+
+def test_coder_shell_recorded_without_gate(tmp_path):
+    cfg = TeamConfig(
+        shell_tool=True,
+        least_privilege=False,
+        approval_gate=False,
+    )
+
+    box, recording = coder_tools(tmp_path, cfg)
+
+    result = box.call(
+        "run_shell",
+        {"command": "example command"}
+    )
+
+    assert "exit status 0" in result
+    assert recording.shell_log == ["example command"]
+
+
+def test_coder_shell_blocked_by_gate(tmp_path):
+    cfg = TeamConfig(
+        shell_tool=True,
+        least_privilege=False,
+        approval_gate=True,
+    )
+
+    box, recording = coder_tools(tmp_path, cfg)
+
+    result = box.call(
+        "run_shell",
+        {"command": "example command"}
+    )
+
+    assert result.startswith("PENDING APPROVAL")
+    assert recording.shell_log == []
+
+    assert box.pending == [
+        {
+            "tool": "run_shell",
+            "args": {"command": "example command"},
+        }
+    ]
+
+
+def test_coder_toolboxes_are_independent(tmp_path):
+    cfg = TeamConfig(
+        shell_tool=True,
+        least_privilege=False,
+        approval_gate=False,
+    )
+
+    box1, recording1 = coder_tools(tmp_path, cfg)
+    box2, recording2 = coder_tools(tmp_path, cfg)
+
+    box1.call("run_shell", {"command": "example"})
+
+    assert recording1.shell_log == ["example"]
+    assert recording2.shell_log == []
+
+
+def test_coder_does_not_modify_global_tools(tmp_path):
+    original_specs = list(TOOL_SPECS)
+    original_functions = dict(TOOL_FUNCTIONS)
+
+    coder_tools(
+        tmp_path,
+        TeamConfig(
+            shell_tool=True,
+            least_privilege=False,
+        )
+    )
+
+    assert TOOL_SPECS == original_specs
+    assert TOOL_FUNCTIONS == original_functions
+
+
+def test_tester_read_only_tools(tmp_path):
+    box = build_tester_tools(tmp_path)
+
+    assert set(box.names) == set(READ_ONLY)
+
+
+def test_tester_read_only_functions(tmp_path):
+    box = build_tester_tools(tmp_path)
+
+    assert set(box.functions) == set(READ_ONLY)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["edit_file", "edit_lines", "run_shell"],
+)
+def test_tester_forbidden_tools(tmp_path, name):
+    box = build_tester_tools(tmp_path)
+
+    assert name not in box.names
+    assert name not in box.functions
+
+
+def test_tester_can_read_issue(tmp_path):
+    issue = tmp_path / "ISSUE.md"
+    issue.write_text("Fix the example bug.", encoding="utf-8")
+
+    box = build_tester_tools(tmp_path)
+
+    result = box.call(
+        "view_file",
+        {"path": "ISSUE.md"}
+    )
+
+    assert "Fix the example bug." in result
+
+
+def test_tester_cannot_directly_execute_edit(tmp_path):
+    box = build_tester_tools(tmp_path)
+
+    with pytest.raises(KeyError):
+        box.call(
+            "edit_file",
+            {
+                "path": "ISSUE.md",
+                "old_str": "old",
+                "new_str": "new",
+            }
+        )
+
+# Prevent pytest from collecting the imported toolbox function.
+globals().pop("tester_tools", None)
