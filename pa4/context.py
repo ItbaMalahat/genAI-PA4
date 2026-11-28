@@ -32,7 +32,21 @@ def truncate_output(text: str, max_chars: int = 4000) -> str:
     max_chars // 2 characters, joined by the marker f"\\n[... {k} characters omitted ...]\\n", where k is the
     number of characters dropped. (Head and tail both matter: errors are often at the end.)
     """
-    raise NotImplementedError("TODO A3: truncate_output")
+        # Return unchanged text if it is within the limit.
+    if len(text) <= max_chars:
+        return text
+
+    # Calculate how many characters to keep on each side.
+    half = max_chars // 2
+
+    # Keep the beginning and end of the text.
+    head = text[:half]
+    tail = text[-half:] if half > 0 else ""
+
+    # Calculate how many characters were removed.
+    k = len(text) - len(head) - len(tail)
+
+    return f"{head}\n[... {k} characters omitted ...]\n{tail}"
 
 
 def compact_history(messages: list[dict], max_tokens: int, count_fn=count_tokens) -> list[dict]:
@@ -50,4 +64,139 @@ def compact_history(messages: list[dict], max_tokens: int, count_fn=count_tokens
         called in them with counts (f"tools used: view_file x3, run_tests x1"). If a run_tests result was
         dropped, it also includes the first line of the latest one (f"last test result: {line}").
     """
-    raise NotImplementedError("TODO A3: compact_history")
+        # If the conversation already fits, return a new list
+    # containing the same messages.
+    if count_fn(messages) <= max_tokens:
+        return list(messages)
+
+    # ==========================================
+    # 1. PRESERVE THE SYSTEM PROMPTS AND TASK
+    # ==========================================
+
+    head_end = 0
+
+    # Preserve all leading system messages.
+    while (
+        head_end < len(messages)
+        and messages[head_end]["role"] == "system"
+    ):
+        head_end += 1
+
+    # Preserve the original user task.
+    if (
+        head_end < len(messages)
+        and messages[head_end]["role"] == "user"
+    ):
+        head_end += 1
+
+    head = messages[:head_end]
+
+    # ==========================================
+    # 2. CREATE A SUMMARY OF REMOVED MESSAGES
+    # ==========================================
+
+    def make_note(dropped):
+        tool_counts = {}
+        tool_names = {}
+        last_test_result = None
+
+        for message in dropped:
+
+            # Count tools requested by assistant messages.
+            if message["role"] == "assistant":
+
+                for call in message.get("tool_calls") or []:
+
+                    name = call["function"]["name"]
+
+                    # Count how often each tool was requested.
+                    tool_counts[name] = (
+                        tool_counts.get(name, 0) + 1
+                    )
+
+                    # Remember which tool belongs to each ID.
+                    tool_names[call["id"]] = name
+
+            # Identify results belonging to run_tests.
+            elif message["role"] == "tool":
+
+                call_id = message.get("tool_call_id")
+
+                if tool_names.get(call_id) == "run_tests":
+
+                    content = message.get("content") or ""
+                    lines = content.splitlines()
+
+                    last_test_result = (
+                        lines[0] if lines else ""
+                    )
+
+        # Format the tool usage counts.
+        tools_used = ", ".join(
+            f"{name} x{count}"
+            for name, count in tool_counts.items()
+        )
+
+        if not tools_used:
+            tools_used = "none"
+
+        # Construct the compaction note.
+        content = (
+            f"{COMPACT_PREFIX} "
+            f"{len(dropped)} messages removed; "
+            f"tools used: {tools_used}"
+        )
+
+        # Include the latest removed test result.
+        if last_test_result is not None:
+            content += (
+                f"; last test result: {last_test_result}"
+            )
+
+        content += "]"
+
+        return {
+            "role": "user",
+            "content": content
+        }
+
+    # ==========================================
+    # 3. FIND THE EARLIEST VALID TAIL
+    # ==========================================
+
+    fallback = head + [make_note([])]
+
+    # Try removing progressively more old messages.
+    for start in range(head_end, len(messages)):
+
+        # Never begin the retained history with a tool result.
+        if messages[start]["role"] == "tool":
+            continue
+
+        # Messages that will be removed.
+        dropped = messages[head_end:start]
+
+        # Recent messages that will be preserved.
+        tail = messages[start:]
+
+        # Summarize the removed messages.
+        note = make_note(dropped)
+
+        # Construct the candidate conversation.
+        candidate = head + [note] + tail
+
+        # Remember the latest valid candidate.
+        fallback = candidate
+
+        # Return immediately when a candidate fits.
+        # This preserves as much history as possible.
+        if count_fn(candidate) <= max_tokens:
+            return candidate
+
+    # ==========================================
+    # 4. HANDLE AN EXTREMELY SMALL TOKEN LIMIT
+    # ==========================================
+
+    # If no candidate fits, keep the latest valid suffix,
+    # even if the conversation exceeds the token budget.
+    return fallback

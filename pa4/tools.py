@@ -39,7 +39,27 @@ def _read_text(task_dir, path) -> tuple[Path, str]:
         raise ToolError(f"no such file: {path}")
     return p, p.read_text(encoding="utf-8")
 
+def _checked_write(p: Path, updated: str) -> None:
+    """Validate Python syntax before saving an edited file."""
 
+    # Syntax validation is required only for Python files.
+    if p.suffix == ".py":
+
+        try:
+            # Compile the proposed file contents without executing them.
+            compile(updated.encode("utf-8"), str(p), "exec")
+
+        except SyntaxError as e:
+
+            # The invalid content has not been written to disk,
+            # so the original file remains unchanged.
+            raise ToolError(
+                f"edit reverted: syntax error at line "
+                f"{e.lineno}: {e.msg}"
+            ) from e
+
+    # Save the updated content only after validation succeeds.
+    p.write_text(updated, encoding="utf-8")
 def view_file(task_dir, path: str, start: int = 1, window: int = VIEW_DEFAULT) -> str:
     """Show a window of a file with line numbers.
 
@@ -47,7 +67,35 @@ def view_file(task_dir, path: str, start: int = 1, window: int = VIEW_DEFAULT) -
     f"{i:>4} | {text}". `start` is clamped into [1, n] and `window` into [1, VIEW_MAX]. An empty file gives
     exactly '{path} (empty file)'. A missing path or a directory raises ToolError('no such file: {path}').
     """
-    raise NotImplementedError("TODO A3: view_file")
+        # Read the file using the provided safe helper.
+    _, text = _read_text(task_dir, path)
+
+    # Split the text into individual lines.
+    lines = text.splitlines()
+    n = len(lines)
+
+    # Handle empty files separately.
+    if n == 0:
+        return f"{path} (empty file)"
+
+    # Restrict start to the valid range [1, n].
+    start = max(1, min(start, n))
+
+    # Restrict window to the valid range [1, VIEW_MAX].
+    window = max(1, min(window, VIEW_MAX))
+
+    # Calculate the last line to display.
+    end = min(start + window - 1, n)
+
+    # Create the output header.
+    result = [f"{path} (lines {start}-{end} of {n})"]
+
+    # Add each requested line with its line number.
+    for i in range(start, end + 1):
+        result.append(f"{i:>4} | {lines[i - 1]}")
+
+    # Combine everything into a single string.
+    return "\n".join(result)
 
 
 def search_code(task_dir, pattern: str, max_hits: int = 30) -> str:
@@ -58,7 +106,54 @@ def search_code(task_dir, pattern: str, max_hits: int = 30) -> str:
     No hits gives exactly f"no matches for {pattern!r}". An empty pattern raises ToolError. Files that are
     not valid UTF-8 are skipped.
     """
-    raise NotImplementedError("TODO A3: search_code")
+        # An empty search pattern is not allowed.
+    if not pattern:
+        raise ToolError("search pattern must not be empty")
+
+    hits = []
+
+    # Search all visible files in sorted path order.
+    for path in sorted(visible_files(task_dir)):
+
+        try:
+            _, text = _read_text(task_dir, path)
+
+        except UnicodeDecodeError:
+            # Skip files that are not valid UTF-8.
+            continue
+
+        # Enumerate lines starting from 1.
+        for line_number, line in enumerate(
+            text.splitlines(), start=1
+        ):
+
+            # Check whether the pattern occurs in the line.
+            if pattern in line:
+
+                # Remove surrounding whitespace and limit text length.
+                clean_line = line.strip()[:200]
+
+                hits.append(
+                    f"{path}:{line_number}: {clean_line}"
+                )
+
+    # Handle searches with no matches.
+    if not hits:
+        return f"no matches for {pattern!r}"
+
+    # Prevent negative output limits.
+    max_hits = max(0, max_hits)
+
+    # Keep only the allowed number of matches.
+    result = hits[:max_hits]
+
+    # Report how many additional matches were omitted.
+    remaining = len(hits) - len(result)
+
+    if remaining > 0:
+        result.append(f"[... {remaining} more matches]")
+
+    return "\n".join(result)
 
 
 def edit_file(task_dir, path: str, old_str: str, new_str: str) -> str:
@@ -71,7 +166,30 @@ def edit_file(task_dir, path: str, old_str: str, new_str: str) -> str:
     'edit reverted: syntax error at line 5: invalid syntax'). On success return f"OK: edited {path}".
     A missing file raises ToolError('no such file: {path}').
     """
-    raise NotImplementedError("TODO A3: edit_file")
+        # Read the original file.
+    p, original = _read_text(task_dir, path)
+
+    # Count occurrences of old_str.
+    # An empty old_str must count as zero matches.
+    if old_str == "":
+        k = 0
+    else:
+        k = original.count(old_str)
+
+    # Reject missing or ambiguous matches.
+    if k != 1:
+        raise ToolError(
+            f"old_str must match exactly once, found {k} matches"
+        )
+
+    # Construct the updated file content.
+    updated = original.replace(old_str, new_str, 1)
+
+    # Validate and save the updated content.
+    _checked_write(p, updated)
+
+    # Return the required success message.
+    return f"OK: edited {path}"
 
 
 def edit_lines(task_dir, path: str, start: int, end: int, new_text: str) -> str:
@@ -83,7 +201,55 @@ def edit_lines(task_dir, path: str, start: int, end: int, new_text: str) -> str:
     added to new_text if it lacks one (unless it is ''). Same syntax check and revert as edit_file. On
     success return f"OK: replaced lines {start}-{end} of {path} ({k} new lines)", k = lines in new_text.
     """
-    raise NotImplementedError("TODO A3: edit_lines")
+        # Read the original file.
+    p, original = _read_text(task_dir, path)
+
+    # Split into lines while preserving newline characters.
+    lines = original.splitlines(keepends=True)
+
+    n = len(lines)
+
+    # Validate the requested line range.
+    if not (
+        1 <= start <= n + 1
+        and start - 1 <= end <= n
+    ):
+        raise ToolError(
+            f"invalid line range: {start}-{end} "
+            f"for a file with {n} lines"
+        )
+
+    # Add a trailing newline to nonempty replacement text.
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+
+    # Split the replacement into individual lines.
+    new_lines = new_text.splitlines(keepends=True)
+
+    # Preserve all lines before the edited range.
+    before = "".join(lines[:start - 1])
+
+    # Preserve all lines after the edited range.
+    after = "".join(lines[end:])
+
+    # Handle appending to a file whose last line
+    # does not already end with a newline.
+    if before and new_text and not before.endswith("\n"):
+        before += "\n"
+
+    # Combine unchanged and replacement content.
+    updated = before + new_text + after
+
+    # Validate Python syntax and save.
+    _checked_write(p, updated)
+
+    # Return the number of inserted or replacement lines.
+    k = len(new_lines)
+
+    return (
+        f"OK: replaced lines {start}-{end} "
+        f"of {path} ({k} new lines)"
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -101,9 +267,67 @@ RUN_TESTS_SPEC = _spec("run_tests", "Run the hidden test suite. Returns pass/fai
 
 TOOL_SPECS = [
     LIST_FILES_SPEC,
-    # TODO A3: add specs for view_file, search_code, edit_file and edit_lines (use _spec). Parameter names
-    # must match the function arguments after task_dir; mark the ones without defaults as required.
-    # Descriptions matter: they are the only manual the model gets.
+
+    _spec(
+        "view_file",
+        "Read a numbered window of an existing file. "
+        "Line numbers start at 1. "
+        "The default window is 60 lines and the maximum "
+        "is 200 lines. Use this before editing code.",
+        {
+            "path": {"type": "string"},
+            "start": {"type": "integer"},
+            "window": {"type": "integer"}
+        },
+        ["path"]
+    ),
+
+    _spec(
+        "search_code",
+        "Search visible repository files for a "
+        "case-sensitive substring. Returns matching "
+        "file paths, line numbers and text. "
+        "Use this to locate functions or relevant code. "
+        "Returns at most max_hits matches, default 30.",
+        {
+            "pattern": {"type": "string"},
+            "max_hits": {"type": "integer"}
+        },
+        ["pattern"]
+    ),
+
+    _spec(
+        "edit_file",
+        "Replace an exact snippet of text in an existing file. "
+        "old_str must occur exactly once. Include enough "
+        "surrounding text to make the match unique. "
+        "Python edits with syntax errors are rejected. "
+        "Prefer small targeted changes, then run tests.",
+        {
+            "path": {"type": "string"},
+            "old_str": {"type": "string"},
+            "new_str": {"type": "string"}
+        },
+        ["path", "old_str", "new_str"]
+    ),
+
+    _spec(
+        "edit_lines",
+        "Replace an inclusive range of lines using "
+        "1-based line numbers. Use empty new_text to "
+        "delete lines. Set end to start - 1 to insert "
+        "before start without deleting anything. "
+        "Use view_file first to obtain line numbers. "
+        "Python edits with syntax errors are rejected.",
+        {
+            "path": {"type": "string"},
+            "start": {"type": "integer"},
+            "end": {"type": "integer"},
+            "new_text": {"type": "string"}
+        },
+        ["path", "start", "end", "new_text"]
+    ),
+
     RUN_TESTS_SPEC,
 ]
 
