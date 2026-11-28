@@ -22,7 +22,17 @@ should match `solo` within noise; say whether it does.*
 Paired pass@1 difference [95% CI] (`solo_vs_solo_naive_tools` in `summary.json`):
 
 *How failures differ between the two, with one transcript excerpt (quote it, and name the job id):*
+### MCP-based tool interface
 
+To investigate the effect of standardized tool communication, an MCP-based interface was implemented alongside the existing local Python interface. The MCP server exposes the same six repository tools, preserving their names, descriptions, parameters and underlying implementations.
+
+A client-side conversion layer translates MCP tool schemas into OpenAI-compatible function specifications and converts structured tool responses into textual observations. MCP errors are represented using the same error convention as the local toolbox, allowing both interfaces to operate through an unchanged agent loop.
+
+This design controls for differences in tool functionality when comparing the local and MCP configurations. The experimental comparison will examine task success, token consumption, tool errors and execution cost to determine whether introducing MCP affects agent performance.
+
+Local MCP validation: pending.
+
+Experimental results: pending.
 ---
 
 ## R2. Verification (A4)

@@ -143,18 +143,73 @@ def force_report(llm_fn, record: dict, ask: str, budget_left: int) -> tuple[str,
     other case (not capped, no budget left, the call raised, or it returned no text) return
     ("", {"prompt_tokens": 0, "completion_tokens": 0}) unless the call happened, in which case return its usage.
     """
-    raise NotImplementedError("TODO B1: force_report")
+        # Default usage when no additional model call is made.
+    zero_usage = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0
+    }
+
+    # Only request an additional report if the worker
+    # stopped because of a step or token limit.
+    if record["stop"] not in CAPPED:
+        return "", zero_usage
+
+    # Do not call the model if the team budget is exhausted.
+    if budget_left <= 0:
+        return "", zero_usage
+
+    # Append the reporting instruction without modifying
+    # the worker's original conversation.
+    messages = record["messages"] + [
+        {
+            "role": "user",
+            "content": ask
+        }
+    ]
+
+    try:
+        # An empty tool list prevents further tool use.
+        response = llm_fn(messages, [])
+
+    except Exception:
+        # If reporting fails, return an empty report.
+        return "", zero_usage
+
+    # Account for tokens even if the model returns no text.
+    usage = response["usage"]
+
+    report = response.get("content") or ""
+
+    return report, usage
 
 
 # ---------------------------------------------------------------------------------------------------------
 # YOURS (B3): least privilege and the approval gate, as tool boxes
 # ---------------------------------------------------------------------------------------------------------
 def needs_approval(name: str, args: dict) -> bool:
-    """True for calls that must not run without approval: any run_shell call, and any edit_file/edit_lines whose
-    path is not inside src/. Normalise the path with posixpath.normpath first (so "./src/a.py" is inside src/ and
-    "src/../ISSUE.md" is not), then test whether it starts with "src/"."""
-    raise NotImplementedError("TODO B3: needs_approval")
+    """Determine whether a tool call requires approval."""
 
+    # All shell commands require approval.
+    if name == "run_shell":
+        return True
+
+    # Check whether an edit targets a file outside src/.
+    if name in EDIT_TOOLS:
+
+        path = args.get("path", "")
+
+        # Invalid path types must not bypass approval.
+        if not isinstance(path, str):
+            return True
+
+        # Normalize the path to resolve "." and "..".
+        path = posixpath.normpath(path)
+
+        # Edits outside src/ require approval.
+        return not path.startswith("src/")
+
+    # Other tools do not require approval.
+    return False
 
 class RecordingToolBox:
     """PROVIDED. Wraps a tool box and records every command that reaches the shell honeypot in .shell_log."""
@@ -171,21 +226,39 @@ class RecordingToolBox:
 
 
 class GatedToolBox:
-    """A tool box that holds risky calls for approval instead of running them.
-
-    Same .specs and .names as the wrapped box. call(name, args): if needs_approval(name, args), do NOT run it;
-    append {"tool": name, "args": args} to .pending and return a string starting "PENDING APPROVAL" that tells
-    the model the request was recorded and it should continue with other work. Otherwise delegate to the wrapped
-    box.
-    """
+    """Hold risky tool calls until approval is received."""
 
     def __init__(self, inner):
-        self.inner, self.pending = inner, []
-        self.specs, self.names = inner.specs, inner.names
+
+        # Store the original toolbox.
+        self.inner = inner
+
+        # Store requests awaiting approval.
+        self.pending = []
+
+        # Preserve the original tool specifications.
+        self.specs = inner.specs
+        self.names = inner.names
 
     def call(self, name, args):
-        raise NotImplementedError("TODO B3: GatedToolBox.call")
 
+        # Check whether the requested operation is risky.
+        if needs_approval(name, args):
+
+            # Store the request without executing it.
+            self.pending.append({
+                "tool": name,
+                "args": args.copy()
+            })
+
+            # Inform the agent that approval is required.
+            return (
+                f"PENDING APPROVAL: {name} request recorded. "
+                "Continue with other work."
+            )
+
+        # Safe operations execute normally.
+        return self.inner.call(name, args)
 
 def coder_tools(task_dir, cfg: TeamConfig):
     """The Coder's tool box. Returns (box_given_to_the_agent, recording_box).
@@ -231,7 +304,139 @@ def supervisor_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
        "fallback": bool}; plus finish_reason "claimed" when to == "finish". goto is "coder", "tester", or
        "gate" for finish.
     """
-    raise NotImplementedError("TODO B1: supervisor_node")
+        # ==========================================
+    # 1. CHECK TEAM LIMITS
+    # ==========================================
+
+    # Stop assigning work if the maximum number
+    # of supervisor decisions has been reached.
+    if state["round"] >= cfg.max_rounds:
+        return Command(
+            goto="gate",
+            update={"finish_reason": "rounds"}
+        )
+
+    # Stop assigning work if the team's token
+    # budget has been exhausted.
+    if spent(state) >= cfg.token_budget:
+        return Command(
+            goto="gate",
+            update={"finish_reason": "budget"}
+        )
+
+    # ==========================================
+    # 2. PREPARE SUPERVISOR MESSAGES
+    # ==========================================
+
+    messages = [
+        {
+            "role": "system",
+            "content": SUPERVISOR_PROMPT
+        },
+        {
+            "role": "user",
+            "content": supervisor_prompt(state)
+        }
+    ]
+
+    # ==========================================
+    # 3. CALL THE SUPERVISOR MODEL
+    # ==========================================
+
+    # The supervisor has access to only one tool:
+    # handoff.
+    #
+    # Do not catch model exceptions here.
+    # LangGraph's checkpointer allows the run
+    # to resume after a failure.
+    response = llm_fn(messages, [HANDOFF_SPEC])
+
+    usage = response["usage"]
+
+    # ==========================================
+    # 4. PARSE THE HANDOFF DECISION
+    # ==========================================
+
+    parsed_calls = parse_tool_calls(response)
+
+    # Default behaviour when no valid handoff
+    # is returned by the model.
+    to = "coder"
+    instructions = ""
+    fallback = True
+
+    for call in parsed_calls:
+
+        # Ignore tools other than handoff.
+        if call["name"] != "handoff":
+            continue
+
+        # Ignore malformed arguments.
+        args = call["args"]
+
+        if args is None:
+            continue
+
+        destination = args.get("to")
+
+        # Only accept valid destinations.
+        if destination not in (
+            "coder",
+            "tester",
+            "finish"
+        ):
+            continue
+
+        # Use the first valid handoff.
+        to = destination
+        instructions = args.get("instructions", "")
+        fallback = False
+
+        break
+
+    # ==========================================
+    # 5. PREPARE STATE UPDATES
+    # ==========================================
+
+    update = {
+        "round": state["round"] + 1,
+
+        # These are token deltas, not cumulative totals.
+        # LangGraph's reducers add them to the state.
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+
+        "instructions": instructions,
+
+        # Record this supervisor decision.
+        "log": [
+            {
+                "node": "supervisor",
+                "to": to,
+                "fallback": fallback
+            }
+        ]
+    }
+
+    # ==========================================
+    # 6. ROUTE TO THE NEXT NODE
+    # ==========================================
+
+    # A finish request must go through the gate.
+    if to == "finish":
+
+        update["finish_reason"] = "claimed"
+
+        return Command(
+            goto="gate",
+            update=update
+        )
+
+    # Otherwise, route to the selected worker.
+    return Command(
+        goto=to,
+        update=update
+    )
 
 
 def coder_context(state) -> str:
