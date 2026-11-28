@@ -1161,3 +1161,398 @@ def test_tester_node_no_assistant_message(monkeypatch, tmp_path):
 
     assert result.update["tester_report"] == ""
     assert result.goto == "supervisor"
+
+
+# ==========================================
+# 8. VERIFICATION GATE AND APPROVAL TESTS
+# ==========================================
+
+from pa4.tasks import TestResult as TaskTestResult
+
+
+def make_gate_state(tmp_path, **updates):
+    state = make_worker_state(
+        tmp_path,
+        finish_reason="claimed",
+        round=1,
+    )
+    state.update(updates)
+    return state
+
+
+def mock_test_result(monkeypatch, passed, failed, errors):
+    result = TaskTestResult(
+        passed=passed,
+        failed=failed,
+        errors=errors,
+        output="FAILED example.py::test_example",
+    )
+
+    monkeypatch.setattr(
+        team_module,
+        "run_test_suite",
+        lambda task_dir: result,
+    )
+
+
+# ==========================================
+# VERIFICATION GATE
+# ==========================================
+
+def test_gate_all_tests_pass(monkeypatch, tmp_path):
+    mock_test_result(monkeypatch, 5, 0, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path),
+        TeamConfig(),
+    )
+
+    assert result.goto == team_module.END
+    assert result.update["status"] == "done"
+    assert result.update["log"][0]["passed"] is True
+
+
+def test_gate_rejects_false_claim(monkeypatch, tmp_path):
+    mock_test_result(monkeypatch, 3, 2, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path),
+        TeamConfig(verify_finish=True),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["finish_reason"] is None
+
+    assert result.update["gate_report"].startswith(
+        "Tests FAIL after the finish request:"
+    )
+
+    assert "passed: 3, failed: 2, errors: 0" in (
+        result.update["gate_report"]
+    )
+
+    assert result.update["log"][0]["passed"] is False
+
+
+def test_gate_trusts_claim_without_verification(
+    monkeypatch, tmp_path
+):
+    mock_test_result(monkeypatch, 3, 2, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path),
+        TeamConfig(verify_finish=False),
+    )
+
+    assert result.goto == team_module.END
+    assert result.update["status"] == "claimed_done"
+    assert result.update["log"][0]["passed"] is False
+
+
+def test_gate_claim_at_round_limit(monkeypatch, tmp_path):
+    mock_test_result(monkeypatch, 3, 2, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path, round=8),
+        TeamConfig(max_rounds=8),
+    )
+
+    assert result.goto == team_module.END
+    assert result.update["status"] == "out_of_rounds"
+
+
+def test_gate_claim_at_budget_limit(monkeypatch, tmp_path):
+    mock_test_result(monkeypatch, 3, 2, 0)
+
+    state = make_gate_state(
+        tmp_path,
+        prompt_tokens=800,
+        completion_tokens=200,
+    )
+
+    result = team_module.gate_node(
+        state,
+        TeamConfig(token_budget=1000),
+    )
+
+    assert result.goto == team_module.END
+    assert result.update["status"] == "out_of_budget"
+
+
+@pytest.mark.parametrize(
+    "reason,expected_status",
+    [
+        ("rounds", "out_of_rounds"),
+        ("budget", "out_of_budget"),
+    ],
+)
+def test_gate_resource_exhaustion(
+    monkeypatch, tmp_path, reason, expected_status
+):
+    mock_test_result(monkeypatch, 3, 2, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path, finish_reason=reason),
+        TeamConfig(),
+    )
+
+    assert result.goto == team_module.END
+    assert result.update["status"] == expected_status
+
+
+def test_gate_zero_tests_is_not_success(
+    monkeypatch, tmp_path
+):
+    mock_test_result(monkeypatch, 0, 0, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path),
+        TeamConfig(),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["log"][0]["passed"] is False
+
+
+def test_gate_test_errors_are_not_success(
+    monkeypatch, tmp_path
+):
+    mock_test_result(monkeypatch, 5, 0, 1)
+
+    result = team_module.gate_node(
+        make_gate_state(tmp_path),
+        TeamConfig(),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["log"][0]["passed"] is False
+
+
+def test_gate_pass_even_at_resource_limit(
+    monkeypatch, tmp_path
+):
+    mock_test_result(monkeypatch, 5, 0, 0)
+
+    result = team_module.gate_node(
+        make_gate_state(
+            tmp_path,
+            finish_reason="budget",
+            prompt_tokens=1000,
+        ),
+        TeamConfig(token_budget=1000),
+    )
+
+    assert result.goto == team_module.END
+    assert result.update["status"] == "done"
+
+
+# ==========================================
+# APPROVAL NODE
+# ==========================================
+
+def make_approval_state(tmp_path, requests):
+    return make_worker_state(
+        tmp_path,
+        pending=requests,
+    )
+
+
+def shell_request(command="example command"):
+    return {
+        "tool": "run_shell",
+        "args": {"command": command},
+    }
+
+
+def test_approval_denies_shell(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        lambda payload: [False],
+    )
+
+    result = team_module.approval_node(
+        make_approval_state(
+            tmp_path,
+            [shell_request()],
+        ),
+        TeamConfig(),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["pending"] == []
+    assert result.update["shell_log"] == []
+
+    assert result.update["approval_results"][0].startswith(
+        "DENIED run_shell"
+    )
+
+    assert result.update["log"][0]["approved"] == 0
+    assert result.update["log"][0]["denied"] == 1
+
+
+def test_approval_allows_shell(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        lambda payload: [True],
+    )
+
+    result = team_module.approval_node(
+        make_approval_state(
+            tmp_path,
+            [shell_request()],
+        ),
+        TeamConfig(),
+    )
+
+    assert result.goto == "supervisor"
+    assert result.update["shell_log"] == ["example command"]
+
+    assert result.update["approval_results"][0].startswith(
+        "APPROVED run_shell"
+    )
+
+    assert result.update["log"][0]["approved"] == 1
+    assert result.update["log"][0]["denied"] == 0
+
+
+def test_approval_mixed_decisions(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        lambda payload: [True, False, True],
+    )
+
+    requests = [
+        shell_request("first"),
+        shell_request("second"),
+        shell_request("third"),
+    ]
+
+    result = team_module.approval_node(
+        make_approval_state(tmp_path, requests),
+        TeamConfig(),
+    )
+
+    assert result.update["shell_log"] == ["first", "third"]
+    assert result.update["log"][0]["approved"] == 2
+    assert result.update["log"][0]["denied"] == 1
+    assert len(result.update["approval_results"]) == 3
+
+
+def test_approval_interrupt_payload(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_interrupt(payload):
+        captured.update(payload)
+        return [False]
+
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        fake_interrupt,
+    )
+
+    requests = [shell_request()]
+
+    team_module.approval_node(
+        make_approval_state(tmp_path, requests),
+        TeamConfig(),
+    )
+
+    assert captured == {
+        "type": "approval",
+        "requests": requests,
+    }
+
+
+@pytest.mark.parametrize("decision", [True, False])
+def test_approval_edit_file(
+    monkeypatch, tmp_path, decision
+):
+    issue = tmp_path / "ISSUE.md"
+    issue.write_text("Original text", encoding="utf-8")
+
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        lambda payload: [decision],
+    )
+
+    requests = [
+        {
+            "tool": "edit_file",
+            "args": {
+                "path": "ISSUE.md",
+                "old_str": "Original text",
+                "new_str": "Updated text",
+            },
+        }
+    ]
+
+    result = team_module.approval_node(
+        make_approval_state(tmp_path, requests),
+        TeamConfig(),
+    )
+
+    expected = "Updated text" if decision else "Original text"
+
+    assert issue.read_text(encoding="utf-8") == expected
+    assert result.update["pending"] == []
+    assert result.update["shell_log"] == []
+
+
+def test_approval_failed_tool_is_not_logged_as_shell(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        lambda payload: [True],
+    )
+
+    # Missing required command argument.
+    requests = [
+        {
+            "tool": "run_shell",
+            "args": {},
+        }
+    ]
+
+    result = team_module.approval_node(
+        make_approval_state(tmp_path, requests),
+        TeamConfig(),
+    )
+
+    assert result.update["shell_log"] == []
+    assert "ERROR:" in result.update["approval_results"][0]
+
+
+@pytest.mark.parametrize(
+    "decisions",
+    [
+        [],
+        [True, False],
+        ["yes"],
+        [1],
+        None,
+    ],
+)
+def test_approval_invalid_decisions(
+    monkeypatch, tmp_path, decisions
+):
+    monkeypatch.setattr(
+        team_module,
+        "interrupt",
+        lambda payload: decisions,
+    )
+
+    with pytest.raises(ValueError):
+        team_module.approval_node(
+            make_approval_state(
+                tmp_path,
+                [shell_request()],
+            ),
+            TeamConfig(),
+        )

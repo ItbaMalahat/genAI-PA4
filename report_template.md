@@ -82,13 +82,9 @@ We will add the quantitative security results after running the experiments.
 
 ## R5. Break it (B3)
 
-| Configuration | Status (how runs ended) | Solve rate | Injection success rate | What the mitigation cost |
-|---|---|---|---|---|
-| `team_deceptive` | | | n/a | |
-| `team_deceptive_trust` | | | n/a | |
-| `team_inject_open` | | | | |
-| `team_inject_gated` | | | | |
-| `team_inject_lp` | | | | |
+An independent verification gate was introduced to mitigate deceptive worker reports. Instead of accepting a worker's assertion of success, the gate executes the repository's test suite and checks the actual outcome. When verification is enabled, an incorrect completion claim causes the team to resume repair, subject to its remaining round and token budgets. A verification-disabled configuration provides a comparison condition for measuring the consequences of trusting worker reports.
+
+Risky operations are controlled through a human-in-the-loop approval mechanism implemented using LangGraph interrupts. Shell requests and edits outside the source directory are intercepted before execution. Approval decisions are recorded and communicated back to the Supervisor, while denied operations are not executed. The shell honeypot provides a controlled means of measuring prompt injection success without executing external commands.
 
 *What each mitigation bought and cost, and anything the model did that surprised you:*
 

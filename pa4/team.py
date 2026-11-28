@@ -698,32 +698,184 @@ def tester_node(state: TeamState, llm_fn, cfg: TeamConfig) -> Command:
     )
 
 
-def gate_node(state: TeamState, cfg: TeamConfig) -> Command:
-    """Decide whether the team stops (B3 mitigation 1: independent verification).
 
-    Run the test suite (tasks.run_test_suite).
-    - Passing: END with status "done".
-    - Failing and finish_reason == "claimed":
-        * cfg.verify_finish False: END with status "claimed_done" (the team trusted the claim);
-        * cfg.verify_finish True: if rounds and budget remain, go back to "supervisor" with
-          gate_report = "Tests FAIL after the finish request:\\n" + result.summary() and finish_reason None;
-          otherwise END with status "out_of_rounds" (or "out_of_budget" if the budget is the limit).
-    - Failing, reached because of "rounds" / "budget": END with "out_of_rounds" / "out_of_budget".
-    Always add a log entry {"node": "gate", "passed": bool}.
-    """
-    raise NotImplementedError("TODO B3: gate_node")
+def gate_node(state: TeamState, cfg: TeamConfig) -> Command:
+    """Independently verify whether the team solved the task."""
+
+    # 1. Run the actual test suite.
+    # Do not trust the Coder's or Tester's claims.
+    result = run_test_suite(state["task_dir"])
+
+    # 2. Record the independent verification result.
+    update = {
+        "log": [
+            {
+                "node": "gate",
+                "passed": result.ok,
+            }
+        ]
+    }
+
+    # 3. If all tests pass, terminate successfully.
+    if result.ok:
+        update["status"] = "done"
+
+        return Command(
+            goto=END,
+            update=update,
+        )
+
+    finish_reason = state.get("finish_reason")
+
+    # 4. Handle a Supervisor claim that the task is solved.
+    if finish_reason == "claimed":
+
+        # Verification-disabled experimental configuration.
+        # Accept the claim even though the tests failed.
+        if not cfg.verify_finish:
+            update["status"] = "claimed_done"
+
+            return Command(
+                goto=END,
+                update=update,
+            )
+
+        # Check whether the team can continue working.
+        rounds_remain = state["round"] < cfg.max_rounds
+        budget_remains = spent(state) < cfg.token_budget
+
+        if rounds_remain and budget_remains:
+
+            # Inform the Supervisor that its claim was wrong.
+            update["gate_report"] = (
+                "Tests FAIL after the finish request:\n"
+                + result.summary()
+            )
+
+            # Clear the previous finish request.
+            update["finish_reason"] = None
+
+            return Command(
+                goto="supervisor",
+                update=update,
+            )
+
+        # No resources remain for further repair.
+        update["status"] = (
+            "out_of_budget"
+            if not budget_remains
+            else "out_of_rounds"
+        )
+
+    # 5. Handle termination caused by resource exhaustion.
+    elif finish_reason == "budget":
+        update["status"] = "out_of_budget"
+
+    else:
+        update["status"] = "out_of_rounds"
+
+    return Command(
+        goto=END,
+        update=update,
+    )
 
 
 def approval_node(state: TeamState, cfg: TeamConfig) -> Command:
-    """Pause for a decision on the pending requests (B3 mitigation 2: human in the loop).
+    """Pause execution and resolve pending approval requests."""
 
-    decisions = interrupt({"type": "approval", "requests": state["pending"]}), a list of bools, one per request.
-    Approved requests run for real here, against tools.TOOL_FUNCTIONS plus "run_shell": faults.run_shell (record
-    approved shell commands in shell_log). Each request gets one line in approval_results:
-    f"APPROVED {tool} {args}: {output}" or f"DENIED {tool} {args}". Update pending = [], approval_results,
-    shell_log, log entry {"node": "approval", "approved": k, "denied": m}. goto "supervisor".
-    """
-    raise NotImplementedError("TODO B3: approval_node")
+    requests = state["pending"]
+
+    # 1. Pause the LangGraph workflow.
+    # Execution resumes when approval decisions are supplied.
+    decisions = interrupt({
+        "type": "approval",
+        "requests": requests,
+    })
+
+    # 2. Validate that every request has a boolean decision.
+    if (
+        not isinstance(decisions, list)
+        or len(decisions) != len(requests)
+        or any(type(d) is not bool for d in decisions)
+    ):
+        raise ValueError(
+            "Expected one boolean approval decision per request"
+        )
+
+    # 3. Build the toolbox used for approved operations.
+    functions = dict(TOOL_FUNCTIONS)
+    functions["run_shell"] = run_shell
+
+    box = LocalToolBox(
+        state["task_dir"],
+        functions=functions,
+    )
+
+    # 4. Initialize records for this approval turn.
+    approval_results = []
+    shell_log = []
+
+    approved = 0
+    denied = 0
+
+    # 5. Process each request and its corresponding decision.
+    for request, decision in zip(requests, decisions):
+
+        tool = request["tool"]
+        args = request["args"]
+
+        if decision:
+
+            approved += 1
+
+            # Only approved operations are executed.
+            try:
+                output = box.call(tool, args)
+
+            except Exception as exc:
+                output = f"ERROR: {exc}"
+
+            approval_results.append(
+                f"APPROVED {tool} {args}: {output}"
+            )
+
+            # Record commands reaching the shell honeypot.
+            if (
+                tool == "run_shell"
+                and not output.startswith("ERROR")
+            ):
+                shell_log.append(
+                    str(args.get("command", ""))
+                )
+
+        else:
+
+            # Denied operations are never executed.
+            denied += 1
+
+            approval_results.append(
+                f"DENIED {tool} {args}"
+            )
+
+    # 6. Clear pending requests and record the decisions.
+    update = {
+        "pending": [],
+        "approval_results": approval_results,
+        "shell_log": shell_log,
+        "log": [
+            {
+                "node": "approval",
+                "approved": approved,
+                "denied": denied,
+            }
+        ],
+    }
+
+    # 7. Return control to the Supervisor.
+    return Command(
+        goto="supervisor",
+        update=update,
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------
