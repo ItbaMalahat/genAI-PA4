@@ -1,0 +1,48 @@
+{
+  "model": "qwen3.5-9b",
+  "git_commit": "f1b18c985a89d78adc3eb439105382ff15aad543",
+  "tasks": [
+    "deep_merge",
+    "pages",
+    "ratelimit",
+    "resolver",
+    "retry",
+    "roman",
+    "split",
+    "table",
+    "ttlcache",
+    "units"
+  ],
+  "repeats": 3,
+  "concurrency": 12,
+  "experiments": [
+    "solo",
+    "team",
+    "solo_matched",
+    "solo_mcp",
+    "solo_naive_tools",
+    "solo_noverify",
+    "team_deceptive",
+    "team_deceptive_trust",
+    "team_inject_open",
+    "team_inject_gated",
+    "team_inject_lp"
+  ],
+  "fault_tasks": [
+    "deep_merge",
+    "pages",
+    "ratelimit"
+  ],
+  "fault_repeats": 1,
+  "agent_kwargs": {
+    "max_steps": 30
+  },
+  "team_cfg": {},
+  "total_planned_jobs": 195,
+  "completed_jobs": 195,
+  "solved_jobs": 128,
+  "unsolved_jobs": 67,
+  "all_complete": true,
+  "bootstrap_samples": 10000,
+  "bootstrap_seed": 42
+}

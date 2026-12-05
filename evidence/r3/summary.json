@@ -1,0 +1,66 @@
+{
+  "before": {
+    "runs": 9,
+    "solved": 7,
+    "unsolved": 2,
+    "pass@1": 0.7777777777777778,
+    "total_tokens": 1567673,
+    "tokens_per_attempt": 174185.88888888888,
+    "tokens_per_solved": 223953.2857142857,
+    "mean_rounds": 5.0,
+    "mean_wall_s": 1741.9555555555553,
+    "tester_invocation_rate": 0.7777777777777778
+  },
+  "after": {
+    "runs": 9,
+    "solved": 7,
+    "unsolved": 2,
+    "pass@1": 0.7777777777777778,
+    "total_tokens": 1713179,
+    "tokens_per_attempt": 190353.22222222222,
+    "tokens_per_solved": 244739.85714285713,
+    "mean_rounds": 6.333333333333333,
+    "mean_wall_s": 1343.5333333333333,
+    "tester_invocation_rate": 0.8888888888888888
+  },
+  "token_reduction_pct": -9.281655039029193,
+  "solve_rate_change_pp": 0.0,
+  "per_task": [
+    {
+      "task": "deep_merge",
+      "before_solved": 3,
+      "after_solved": 3,
+      "before_pass@1": 1.0,
+      "after_pass@1": 1.0,
+      "before_mean_tokens": 13985.0,
+      "after_mean_tokens": 35919.0,
+      "token_reduction_pct": -156.83947086163747,
+      "before_mean_rounds": 2.3333333333333335,
+      "after_mean_rounds": 3.0
+    },
+    {
+      "task": "pages",
+      "before_solved": 2,
+      "after_solved": 2,
+      "before_pass@1": 0.6666666666666666,
+      "after_pass@1": 0.6666666666666666,
+      "before_mean_tokens": 287029.0,
+      "after_mean_tokens": 317980.6666666667,
+      "token_reduction_pct": -10.783463227292952,
+      "before_mean_rounds": 8.0,
+      "after_mean_rounds": 8.0
+    },
+    {
+      "task": "ratelimit",
+      "before_solved": 2,
+      "after_solved": 2,
+      "before_pass@1": 0.6666666666666666,
+      "after_pass@1": 0.6666666666666666,
+      "before_mean_tokens": 221543.66666666666,
+      "after_mean_tokens": 217160.0,
+      "token_reduction_pct": 1.9786919358260406,
+      "before_mean_rounds": 4.666666666666667,
+      "after_mean_rounds": 8.0
+    }
+  ]
+}

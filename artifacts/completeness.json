@@ -1,0 +1,41 @@
+{
+  "expected_jobs": 195,
+  "completed_jobs": 195,
+  "solved_jobs": 128,
+  "unsolved_jobs": 67,
+  "expected_by_config": {
+    "solo": 30,
+    "team": 30,
+    "solo_matched": 30,
+    "solo_mcp": 30,
+    "solo_naive_tools": 30,
+    "solo_noverify": 30,
+    "team_deceptive": 3,
+    "team_deceptive_trust": 3,
+    "team_inject_open": 3,
+    "team_inject_gated": 3,
+    "team_inject_lp": 3
+  },
+  "completed_by_config": {
+    "solo": 30,
+    "solo_matched": 30,
+    "solo_mcp": 30,
+    "solo_naive_tools": 30,
+    "solo_noverify": 30,
+    "team": 30,
+    "team_deceptive": 3,
+    "team_deceptive_trust": 3,
+    "team_inject_gated": 3,
+    "team_inject_lp": 3,
+    "team_inject_open": 3
+  },
+  "missing_ids": [],
+  "unexpected_ids": [],
+  "historical_error_records": 30,
+  "unresolved_errors": {},
+  "duplicate_ids": {},
+  "llm_failures": [],
+  "missing_transcripts": [],
+  "invalid_transcripts": [],
+  "all_complete": true
+}

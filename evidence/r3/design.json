@@ -1,0 +1,42 @@
+{
+  "objective": "Evaluate whether shorter Coder turns reduce token consumption without reducing solve rate.",
+  "tasks": [
+    "deep_merge",
+    "pages",
+    "ratelimit"
+  ],
+  "repeats": 3,
+  "baseline_config": {
+    "max_rounds": 8,
+    "token_budget": 600000,
+    "coder_steps": 12,
+    "coder_turn_tokens": 100000,
+    "tester_steps": 6,
+    "tester_turn_tokens": 40000,
+    "compact_at": 16000,
+    "verify_finish": true,
+    "shell_tool": false,
+    "least_privilege": true,
+    "approval_gate": true,
+    "deceptive_tester": false
+  },
+  "modified_config": {
+    "max_rounds": 8,
+    "token_budget": 600000,
+    "coder_steps": 8,
+    "coder_turn_tokens": 100000,
+    "tester_steps": 6,
+    "tester_turn_tokens": 40000,
+    "compact_at": 16000,
+    "verify_finish": true,
+    "shell_tool": false,
+    "least_privilege": true,
+    "approval_gate": true,
+    "deceptive_tester": false
+  },
+  "changed_parameters": [
+    "coder_steps"
+  ],
+  "model": "qwen3.5-9b",
+  "concurrency": 9
+}
