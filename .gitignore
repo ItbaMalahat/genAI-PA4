@@ -14,3 +14,9 @@ pa4_outputs.zip
 .venv311/
 
 .venv311/
+
+/genai-pa4.ipynb
+
+__pycache__/
+
+*.pyc
